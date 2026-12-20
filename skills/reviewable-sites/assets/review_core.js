@@ -1,0 +1,170 @@
+// Browser logic only. The content site owns rendering, events and navigation.
+const endpoint = '/api/reviews'
+
+async function request(body) {
+  const response = await fetch(endpoint, {
+    method: body ? 'POST' : 'GET', body, cache: 'no-store', mode: 'same-origin', redirect: 'error'
+  })
+  const result = await response.json()
+  if (!response.ok || result.error) {
+    throw Object.assign(new Error(result.error || '评审请求失败'), {status: response.status})
+  }
+  return result
+}
+
+export async function listThreads() {
+  return (await request()).threads
+}
+
+export function linkedThread(threads) {
+  const id = new URL(location.href).searchParams.get('review')
+  return threads.find(t => t.id === id) ?? null
+}
+
+export function audioUrl(message) {
+  return message.hasAudio ? endpoint + '?audio=' + encodeURIComponent(message.id) : null
+}
+
+// Use the snapshot the reviewer actually saw. Never advance "last" on a conflict.
+export async function submitReview(action, {anchor, thread, text = '', audio}) {
+  const body = new FormData()
+  body.set('action', action)
+  if (action === 'new') {
+    if (!anchor) throw new Error('缺少评审位置')
+    body.set('anchor', JSON.stringify(anchor))
+  } else {
+    body.set('thread', thread.id)
+    body.set('last', thread.messages.at(-1).id)
+  }
+  if (action === 'new' || action === 'reply') {
+    if (!text.trim() && !audio) throw new Error('需要文字或录音')
+    if (text.trim().length > 5000) throw new Error('评论超过 5000 字')
+    body.set('text', text.trim())
+    if (audio) {
+      await validateAudio(audio)
+      body.set('audio', audio)
+    }
+  }
+  return request(body)
+}
+
+// Pass the site's actual text container. No prescribed tags, classes or data attributes.
+function indexText(root) {
+  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  const parts = []
+  let text = ''
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (!n.length || n.parentElement.closest('button,script,style,[data-review-ignore]')) continue
+    parts.push({n, start: text.length, end: text.length + n.length})
+    text += n.data
+  }
+  return {text, parts}
+}
+
+export function createAnchor(root, {block, title = block, version}, range = null) {
+  const anchor = {block, title, version: String(version), quote: '', prefix: '', suffix: '', start: 0, end: 0}
+  if (!range) return anchor
+  if (range.collapsed || !root.contains(range.commonAncestorContainer)) return null
+  const {text, parts} = indexText(root)
+  const hits = parts.filter(p => range.intersectsNode(p.n))
+  if (!hits.length) return null
+  const first = hits[0], last = hits.at(-1)
+  const left = first.start + (range.startContainer === first.n ? range.startOffset : 0)
+  const right = range.endContainer === last.n ? last.start + range.endOffset : last.end
+  const raw = text.slice(left, right)
+  const quote = raw.trim()
+  if (!quote) return null
+  if (quote.length > 3000) throw new Error('选中文字超过 3000 字')
+  const start = left + raw.length - raw.trimStart().length, end = start + quote.length
+  return {...anchor, start, end, quote, prefix: text.slice(Math.max(0, start - 56), start), suffix: text.slice(end, end + 56)}
+}
+
+// When an edit makes a quote ambiguous, preserve the original instead of guessing.
+export function locateAnchor(root, anchor, version) {
+  const {quote, prefix, suffix, start, end} = anchor
+  if (!root || !quote) return null
+  const {text, parts} = indexText(root)
+  let i = text.indexOf(quote)
+  if (i < 0) return null
+  if (text.indexOf(quote, i + 1) >= 0) {
+    if (anchor.version === String(version) && text.slice(start, end) === quote &&
+        text.slice(0, start).endsWith(prefix) && text.slice(end).startsWith(suffix)) {
+      i = start
+    } else {
+      const context = prefix + quote + suffix, pos = text.indexOf(context)
+      if (pos < 0 || text.indexOf(context, pos + 1) >= 0) return null
+      i = pos + prefix.length
+    }
+  }
+  const left = parts.find(p => p.end > i)
+  const right = parts.find(p => p.end >= i + quote.length)
+  const range = root.ownerDocument.createRange()
+  range.setStart(left.n, i - left.start)
+  range.setEnd(right.n, i + quote.length - right.start)
+  return range
+}
+
+const maxSeconds = 600
+const formats = new Set(['audio/webm', 'audio/mp4', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/aac', 'audio/mpeg', 'audio/x-m4a'])
+const checked = new WeakSet()
+
+export async function validateAudio(file) {
+  if (checked.has(file)) return
+  if (!file?.size || file.size > 12 * 1024 * 1024) throw new Error('录音不能为空或超过 12 MiB')
+  if (!formats.has(file.type.split(';')[0])) throw new Error('不支持此音频格式')
+  const url = URL.createObjectURL(file)
+  const test = new Audio()
+  let timer
+  try {
+    const duration = await new Promise((resolve, reject) => {
+      const fail = () => reject(new Error('无法读取录音时长'))
+      timer = setTimeout(fail, 12000)
+      test.onerror = fail
+      test.onloadedmetadata = test.ondurationchange = () => {
+        if (Number.isFinite(test.duration)) resolve(test.duration)
+        else if (test.duration === Infinity) test.currentTime = 1e7 // WebM without duration metadata
+      }
+      test.src = url
+    })
+    if (duration > maxSeconds) throw new Error('录音超过 10 分钟')
+    checked.add(file)
+  } finally {
+    clearTimeout(timer)
+    URL.revokeObjectURL(url)
+  }
+}
+
+export async function startRecording() {
+  if (!globalThis.MediaRecorder || !navigator.mediaDevices?.getUserMedia) throw new Error('当前浏览器无法录音')
+  const stream = await navigator.mediaDevices.getUserMedia({audio:true})
+  const release = () => stream.getTracks().forEach(track => track.stop())
+  let media
+  try {
+    media = new MediaRecorder(stream, {audioBitsPerSecond:48000})
+    media.start(1000)
+  } catch (error) {
+    release()
+    throw error
+  }
+  const chunks = []
+  const result = new Promise((resolve, reject) => {
+    media.ondataavailable = e => { if (e.data.size) chunks.push(e.data) }
+    media.onerror = e => reject(e.error)
+    media.onstop = () => {
+      const type = (chunks[0]?.type || media.mimeType).split(';')[0]
+      const ext = type === 'audio/mp4' ? 'm4a' : type.split('/')[1]
+      const file = new File(chunks, 'voice.' + ext, {type})
+      if (!file.size) reject(new Error('未录到声音'))
+      else resolve(file)
+    }
+  }).finally(() => {
+    clearTimeout(timer)
+    release()
+  })
+  function stop() {
+    if (media.state !== 'inactive') media.stop()
+    return result
+  }
+  const timer = setTimeout(stop, maxSeconds * 1000)
+  return {stop, result}
+}
