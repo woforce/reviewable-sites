@@ -53,12 +53,17 @@ function fixture(t) {
       const bytes = await new Response(body).arrayBuffer();
       files.set(key, { bytes, httpMetadata: options?.httpMetadata });
     },
-    async get(key) {
+    async head(key) {
+      const f=files.get(key);
+      return f ? {size:f.bytes.byteLength} : null;
+    },
+    async get(key,{range}={}) {
       const file = files.get(key);
       if (!file) return null;
+      const bytes = range ? file.bytes.slice(range.offset,range.offset+range.length) : file.bytes;
       return {
         size: file.bytes.byteLength, httpMetadata: file.httpMetadata,
-        body: new Response(file.bytes).body, arrayBuffer: async () => file.bytes.slice(0),
+        body: new Response(bytes).body, arrayBuffer: async () => bytes.slice(0),
       };
     },
     async delete(key) { files.delete(key); },
@@ -100,7 +105,7 @@ function fixture(t) {
   const listener = (input = {action:'claim'}, key = 'local-test') => request('/listener', {
     method:'POST', headers:{'X-Listener-Key':key}, body:JSON.stringify(input),
   });
-  return { site, post, threads, tool, rpc, files, db, request, listener };
+  return { site, post, threads, tool, rpc, files, db, request, listener, BUCKET };
 }
 
 const comment = { action: 'new', anchor: JSON.stringify(anchor), text: '补充指标的定义' };
@@ -149,9 +154,11 @@ test('voice bytes, cross-project denial and transcript requirement', async t => 
   assert.deepEqual(Buffer.from(await res.arrayBuffer()), wav);
   assert.equal((await site('beta', undefined, { audio: msg.id })).ok, false);
   await tool('listen_to_comment', { project: 'beta', message: msg.id }, true);
-  const audio = (await tool('listen_to_comment', { project: 'alpha', message: msg.id })).find(b => b.type === 'audio');
+  const [audio,metadata] = await tool('listen_to_comment', { project: 'alpha', message: msg.id });
   assert.equal(audio.mimeType, 'audio/wav');
   assert.deepEqual(Buffer.from(audio.data, 'base64'), wav);
+  assert.deepEqual(JSON.parse(metadata.text),{part:1,totalParts:1,startSeconds:0,endSeconds:null,hasMore:false,hasCopy:false});
+  await tool('listen_to_comment',{project:'alpha',message:msg.id,part:2},true);
   const reply = { project: 'alpha', ...cursor(thread), text: '已在指标表中补充定义' };
   await tool('reply_to_comment', reply, true);
   const transcript = '指标是什么意思？';
@@ -160,6 +167,65 @@ test('voice bytes, cross-project denial and transcript requirement', async t => 
   assert.equal(last.role, 'codex');
   assert.equal(last.transcript, transcript);
   assert.equal(last.text, reply.text);
+});
+
+test('MCP segments the playback copy without modifying original audio or crossing projects',async t=>{
+  const {post,threads,site,tool,rpc}=fixture(t);
+  const spec=(await rpc('tools/list')).tools.find(t=>t.name==='listen_to_comment').inputSchema;
+  assert.equal(spec.properties.part.type,'integer');
+  assert.ok(!spec.required.includes('part'));
+  const raw=Buffer.alloc(51*24000);
+  for(let i=0;i<raw.length;i++) raw[i]=i%251;
+  const original=new File([wav],'recording.webm',{type:'audio/webm'});
+  await post({...comment,audio:original,pcm:new File([raw],'recording.pcm')});
+  const message=(await threads())[0].messages[0];
+  assert.equal(message.audioParts,3);
+  const response=await site('alpha',undefined,{audio:message.id});
+  assert.equal(response.headers.get('content-type'),'audio/webm');
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()),wav);
+  assert.equal((await site('alpha',undefined,{audio:message.id+'.pcm'})).ok,false);
+  assert.equal((await site('beta',undefined,{audio:message.id})).ok,false);
+  const args={project:'alpha',message:message.id};
+  await tool('listen_to_comment',{...args,project:'beta'},true);
+  for(const part of [0,-1,4,1.5,'1',null]) await tool('listen_to_comment',{...args,part},true);
+  const chunks=[];
+  for(let part=1;part<=3;part++) {
+    const [audio,metadata]=await tool('listen_to_comment',part===1?args:{...args,part});
+    const data=Buffer.from(audio.data,'base64');
+    assert.equal(audio.mimeType,'audio/wav');
+    assert.equal(data.toString('ascii',0,4),'RIFF');
+    assert.equal(data.toString('ascii',8,16),'WAVEfmt ');
+    assert.equal(data.toString('ascii',36,40),'data');
+    assert.equal(data.readUInt32LE(4),data.length-8);
+    assert.equal(data.readUInt32LE(40),data.length-44);
+    assert.equal(data.readUInt16LE(20),1);
+    assert.equal(data.readUInt16LE(22),1);
+    assert.equal(data.readUInt32LE(24),12000);
+    assert.equal(data.readUInt32LE(28),24000);
+    assert.equal(data.readUInt16LE(34),16);
+    assert.deepEqual(JSON.parse(metadata.text),{part,totalParts:3,startSeconds:(part-1)*25,endSeconds:Math.min(51,part*25),hasMore:part!==3,hasCopy:true});
+    chunks.push(data.subarray(44));
+  }
+  assert.deepEqual(Buffer.concat(chunks),raw);
+});
+
+test('PCM validation and failures leave neither partial files nor uncommitted messages',async t=>{
+  const {threads,files,site,BUCKET,db}=fixture(t);
+  const audio=new File([wav],'test.wav',{type:'audio/wav'});
+  const pcm=new File([wav],'test.pcm');
+  const valid={...comment,audio,pcm};
+  for (const bad of [{audio:undefined},{pcm:''},...([0,1,601*24000+2].map(n=>({pcm:new File([new Uint8Array(n)],'bad.pcm')})))]) {
+    assert.equal((await site('alpha',{...valid,...bad})).status,400);
+  }
+  const write=BUCKET.put;
+  BUCKET.put=async (...args)=>{if(args[0].endsWith('.pcm')) throw Error('copy failure');return write(...args)};
+  assert.equal((await site('alpha',valid)).status,500);
+  assert.equal(files.size,0);
+  BUCKET.put=write;
+  db.exec("CREATE TRIGGER stop BEFORE INSERT ON threads BEGIN SELECT RAISE(ABORT,'db failure'); END");
+  assert.equal((await site('alpha',valid)).status,500);
+  assert.equal(files.size,0);
+  assert.deepEqual(await threads(),[]);
 });
 
 test('fresh follow-up protects against stale replies and closure, both sides can reopen', async t => {
@@ -245,6 +311,120 @@ test('one verified reply per review round, even with no new comment', async t =>
 const source = 'aaaaaaaa-1111-2222-3333-444444444444';
 const fork = 'bbbbbbbb-1111-2222-3333-444444444444';
 const urgent = { ...comment, source, instant:'1' };
+
+test('reactions target one Codex reply, including on closed threads, and never create activity',async t=>{
+  const {post,site,threads,tool,db}=fixture(t);
+  await post(comment);
+  const [first]=await threads();
+  const target={project:'alpha',thread:first.id};
+  const reply=async (last,text)=>JSON.parse((await tool('reply_to_comment',{...target,last,text}))[0].text);
+  const old=await reply(first.messages[0].id,'第一条');
+  const next=await reply(old.last,'第二条');
+  await post({action:'close',thread:first.id,last:next.last});
+  const original=(await threads())[0];
+  const row=()=>db.prepare('SELECT updated,revision FROM threads WHERE id=?').get(first.id);
+  const before=row();
+  const input={action:'react',thread:first.id,message:old.last,reaction:'up'};
+  for (const patch of [{reaction:'like'},{reaction:undefined},{message:first.messages[0].id},{message:'absent'}]) {
+    assert.equal((await site('alpha',{...input,...patch})).ok,false);
+  }
+  assert.equal((await site('beta',input)).ok,false);
+  assert.equal((await site('alpha',input,{key:'b-test-key'})).status,403);
+  assert.deepEqual(row(),before);
+  for (const reaction of ['up','down','']) {
+    const response=await site('alpha',{...input,reaction});
+    assert.deepEqual(await response.json(),{ok:true,reaction:reaction||null});
+    const expected=structuredClone(original);
+    if (reaction) expected.messages[1].reaction=reaction;
+    const actual=JSON.parse((await tool('get_review_thread',target))[0].text);
+    assert.deepEqual(actual,expected);
+    assert.equal(row().updated,before.updated);
+  }
+  assert.equal(row().revision,before.revision+3);
+});
+
+test('rating an earlier answer preserves a pending task, its retry and its eventual reply',async t=>{
+  const {post,threads,tool,listener}=fixture(t);
+  await post(comment);
+  const latest=async ()=>(await threads())[0];
+  await tool('reply_to_comment',{project:'alpha',...cursor(await latest()),text:'初次答复'});
+  const first=await latest();
+  const react={action:'react',thread:first.id,message:first.messages.at(-1).id,reaction:'down'};
+  await post({...urgent,...cursor(first),action:'reply'});
+  const queued=await latest();
+  await post(react);
+  assert.deepEqual((await latest()).instant,queued.instant);
+  const {job}=await (await listener()).json();
+  await listener({...job,action:'error',code:'busy'});
+  await post({...react,reaction:'up'});
+  assert.equal((await (await listener({...job,action:'retryBound'})).json()).requeued,1);
+  assert.deepEqual((await (await listener()).json()).job,job);
+  await post({...react,reaction:'down'});
+  await tool('reply_to_comment',{project:'alpha',...cursor(queued),text:'即时答复',instant:true});
+  const result=await latest();
+  assert.equal(result.status,'open');
+  assert.equal(result.messages.length,4);
+  assert.equal(result.messages[1].reaction,'down');
+  assert.equal(result.messages[3].replyTo,job.message);
+});
+
+test('a verified binding retries only the exact busy message once and preserves its audio', async t => {
+  const {post,threads,listener,tool,files}=fixture(t);
+  await post({...urgent,audio:new File([wav],'v.wav',{type:'audio/wav'})});
+  const {job}=await (await listener()).json();
+  assert.ok((await listener({...job,action:'error',code:'busy'})).ok);
+  const first=(await threads())[0];
+  assert.equal(first.instant.error,'来源会话尚未绑定评审侧聊，绑定后会自动重试。');
+  const retry={action:'retryBound',...job};
+  assert.equal((await listener(retry,'wrong')).status,403);
+  for (const bad of [{source:''},{thread:undefined},{message:null},{message:'invalid'}]) {
+    assert.equal((await listener({...retry,...bad})).status,400);
+  }
+  for (const unrelated of [{project:'beta'},{source:fork},{message:fork},{thread:fork}]) {
+    assert.deepEqual(await (await listener({...retry,...unrelated})).json(),{ok:true,requeued:0});
+  }
+  const attempts=await Promise.all([listener(retry),listener(retry)]);
+  assert.deepEqual((await Promise.all(attempts.map(r=>r.json()))).map(r=>r.requeued).sort(),[0,1]);
+  const queued=(await threads())[0];
+  assert.equal(queued.instant.state,'queued');
+  assert.deepEqual(queued.messages,first.messages);
+  assert.equal(files.size,1);
+  assert.deepEqual((await (await listener()).json()).job,job);
+  assert.equal((await (await listener(retry)).json()).requeued,0);
+  await tool('reply_to_comment',{project:job.project,thread:job.thread,last:job.message,text:'已恢复',transcript:'录音',instant:true});
+  assert.equal((await (await listener(retry)).json()).requeued,0);
+  assert.equal((await threads())[0].messages.length,2);
+});
+
+test('bulk binding retry excludes superseded, closed, older and unrelated errors', async t => {
+  const {post,listener,db}=fixture(t);
+  const oldBusy='原会话正被占用。请在来源会话中准备专用侧聊后重试。';
+  const failOne=async (error=oldBusy,from=source,project='alpha')=>{
+    await post({...urgent,source:from},project);
+    const {job}=await (await listener()).json();
+    assert.ok((await listener({...job,action:'error',error})).ok);
+    return job;
+  };
+  const legacy=await failOne();
+  const fresh=await failOne();
+  await failOne(oldBusy,source,'beta');
+  await failOne(oldBusy,fork);
+  await failOne(oldBusy+' 不匹配');
+  const superseded=await failOne();
+  await post({action:'reply',thread:superseded.thread,last:superseded.message,text:'后续问题'});
+  for (const [path,value] of [['$.status','closed'],['$.messages[#-1].created',new Date(Date.now()-86401000).toISOString()],
+    ['$.messages[#-1].role','codex'],['$.instant.message',fork]]) {
+    const bad=await failOne();
+    db.prepare('UPDATE threads SET document=json_set(document,?,?) WHERE id=?').run(path,value,bad.thread);
+  }
+  const retry={action:'retryBound',source,project:'alpha'};
+  assert.deepEqual(await (await listener(retry)).json(),{ok:true,requeued:2});
+  assert.deepEqual(await (await listener(retry)).json(),{ok:true,requeued:0});
+  const claimed=[];
+  for (let i=0;i<2;i++) claimed.push((await (await listener()).json()).job.message);
+  assert.deepEqual(claimed.sort(),[legacy.message,fresh.message].sort());
+  assert.deepEqual(await (await listener()).json(),{job:null});
+});
 
 test('only a claimed instant request can be answered, follow-up routes by opening session', async t => {
   const { listener, post, threads, tool } = fixture(t);

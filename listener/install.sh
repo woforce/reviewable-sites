@@ -11,7 +11,8 @@ node_bin="$(command -v node)"
 mkdir -p "$runtime" "$HOME/Library/LaunchAgents"
 "$node_bin" --check listener.mjs
 "$node_bin" --check side_chat.mjs
-install -m 600 listener.mjs side_chat.mjs "$runtime/"
+"$node_bin" --check service.mjs
+install -m 600 listener.mjs side_chat.mjs service.mjs "$runtime/"
 cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
