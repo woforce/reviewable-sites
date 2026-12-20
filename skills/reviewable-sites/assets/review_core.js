@@ -16,6 +16,16 @@ export async function listThreads() {
   return (await request()).threads
 }
 
+export function setReaction(threadId, messageId, reaction) {
+  if (!['up','down',null].includes(reaction)) throw new Error('无效的回复评价')
+  const body = new FormData()
+  body.set('action', 'react')
+  body.set('thread', threadId)
+  body.set('message', messageId)
+  body.set('reaction', reaction ?? '')
+  return request(body)
+}
+
 // Poll only while an instant request is outstanding. Never replace a user's draft.
 export function watchInstant(threadId, onChange) {
   let stopped = false
@@ -62,7 +72,7 @@ export async function submitReview(action, {anchor, thread, text = '', audio, in
     if (instant) body.set('instant', '1')
     body.set('text', text.trim())
     if (audio) {
-      await validateAudio(audio)
+      body.set('pcm', await validateAudio(audio))
       body.set('audio', audio)
     }
   }
@@ -126,33 +136,35 @@ export function locateAnchor(root, anchor, version) {
 }
 
 const maxSeconds = 600
+const sampleRate = 12000
 const formats = new Set(['audio/webm', 'audio/mp4', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/aac', 'audio/mpeg', 'audio/x-m4a'])
-const checked = new WeakSet()
+const previews = new WeakMap()
 
+// Keep the source file untouched. Review Desk wraps these mono samples in timed WAV chunks.
 export async function validateAudio(file) {
-  if (checked.has(file)) return
+  if (previews.has(file)) return previews.get(file)
   if (!file?.size || file.size > 12 * 1024 * 1024) throw new Error('录音不能为空或超过 12 MiB')
   if (!formats.has(file.type.split(';')[0])) throw new Error('不支持此音频格式')
-  const url = URL.createObjectURL(file)
-  const test = new Audio()
-  let timer
+  let decoded
   try {
-    const duration = await new Promise((resolve, reject) => {
-      const fail = () => reject(new Error('无法读取录音时长'))
-      timer = setTimeout(fail, 12000)
-      test.onerror = fail
-      test.onloadedmetadata = test.ondurationchange = () => {
-        if (Number.isFinite(test.duration)) resolve(test.duration)
-        else if (test.duration === Infinity) test.currentTime = 1e7 // WebM without duration metadata
-      }
-      test.src = url
-    })
-    if (duration > maxSeconds) throw new Error('录音超过 10 分钟')
-    checked.add(file)
-  } finally {
-    clearTimeout(timer)
-    URL.revokeObjectURL(url)
+    const context = new OfflineAudioContext(1, 1, sampleRate)
+    decoded = await context.decodeAudioData(await file.arrayBuffer())
+  } catch {
+    throw new Error('浏览器无法解码这段录音，请重新录制或上传可播放的 WAV 文件。')
   }
+  if (!decoded.length || decoded.sampleRate !== sampleRate) throw new Error('无法读取录音采样，请更换音频文件。')
+  if (decoded.length > maxSeconds * sampleRate) throw new Error('录音超过 10 分钟')
+  const channels = Array.from({length: decoded.numberOfChannels}, (_, i) => decoded.getChannelData(i))
+  const pcm = new DataView(new ArrayBuffer(decoded.length * 2))
+  for (let i = 0; i < decoded.length; i++) {
+    let sum = 0
+    for (const channel of channels) sum += channel[i]
+    const value = Math.round(sum * 32768 / channels.length)
+    pcm.setInt16(i * 2, Math.max(-32768, Math.min(32767, value)), true)
+  }
+  const preview = new File([pcm], 'preview.pcm', {type:'application/octet-stream'})
+  previews.set(file, preview)
+  return preview
 }
 
 export async function startRecording() {
@@ -186,6 +198,7 @@ export async function startRecording() {
     if (media.state !== 'inactive') media.stop()
     return result
   }
-  const timer = setTimeout(stop, maxSeconds * 1000)
+  // Leave a little room for browser scheduling and the final encoded frame.
+  const timer = setTimeout(stop, maxSeconds * 1000 - 250)
   return {stop, result}
 }

@@ -9,7 +9,7 @@ export async function forwardReview(request, env, project) {
   if (!env.REVIEW_ACCESS || !env.REVIEW_KEY || !/^[a-z][a-z0-9_]*$/.test(project)) return denied('评审服务尚未连接。',503);
   if (write && request.headers.get('origin')!==url.origin) return denied('请在当前网站提交。',403);
   if (write && !request.headers.get('content-type')?.startsWith('multipart/form-data')) return denied('表单格式无效。',400);
-  if (write && +request.headers.get('content-length')>13*1024*1024) return denied('附件过大。',413);
+  if (write && +request.headers.get('content-length')>28*1024*1024) return denied('附件过大。',413);
   const target = new URL('/reviews/'+project,reviewHub);
   if (!write && url.searchParams.has('audio')) target.searchParams.set('audio',url.searchParams.get('audio'));
   const headers = {'X-Review-Key':env.REVIEW_KEY,'OAI-Sites-Authorization':'Bearer '+env.REVIEW_ACCESS};

@@ -6,8 +6,9 @@
 
 - `list_projects()` 返回项目标识、标题和网址。`list_open_reviews({project})` 返回所有未关闭讨论。指定讨论时从 URL 查询参数 `review` 取编号，也可以查看已关闭讨论。
 - `get_review_thread({project,thread})` 返回 `anchor`、按时间排列的 `messages`、状态及关闭记录。阅读完整历史，旧回复不豁免本轮复查。`last` 始终取最新消息的 `id`，不能用讨论编号代替。原文已修改时按区块、版本和引用核对，无可靠匹配就保留原话并说明歧义。
-- 对每条有音频的留言，调用 `listen_to_comment({project,message})`，其中 `message` 是消息 ID。工具返回原音频内容块。在 functions.exec 环境里对每个 `type === "audio"` 的内容块调用 `audio(block)`，只把这些内容作为音频送给模型。不要把音频编码打印成文字，不走浏览器外放录音，不把声音交给第三方转写服务。
-- 每条原音优先读取一次，确认听到结尾。若有实际截断，先核对返回的格式和大小。确需分段时在同一次内存读取中解码，按需重听不清楚的部分。听不清的词标记时间位置和「听不清」，不要编造转写或把摘要充作原文。音频未取到时保留讨论并报告具体阻碍。
+- 对每条有音频的留言，调用 `listen_to_comment({project,message,part:1})`，`message` 取消息 ID。对每个音频内容块调用 `audio(block)`，同时读取文字元数据。按 `totalParts` 顺序取完，`part` 从 1 开始，每段最多 25 秒。每段单独输出，核对 `startSeconds`、`endSeconds` 和 `hasMore`。同一个工具结果不要混入大段文本。禁止向聊天打印音频编码。
+- `[omitted … audio items …]` 表示没有听到这段音频。旧录音若 `hasCopy=false` 且原格式无法直接听，按[本地解码](#本地解码)转换成 WAV 再听。严禁用上下文猜写转录、搜缓存找 ASR 或擅自换用转写服务。局部听不清的词标记时间和「听不清」。整段缺失时保留 Open，明确说明缺失的录音和时间段，不按臆测执行。最终汇报披露解码方式、未听清部分、结论更正与影响结论的反例。
+- `message.reaction` 为用户对该条回复的评价。被点踩的答复下次优先复查，明确说明检查结果。不得把点赞当作关闭授权或凭点踩猜测具体意见。
 
 ## 回复
 
@@ -20,3 +21,26 @@
 - 只有 `open` 和 `closed` 两个讨论状态。用户可以在网页上直接关闭和重开。普通回复和即时答复均保持 `open`。
 - `close_thread({project,thread,last,authorization,reason})` 仅用于用户明确委托、已回复且确实处理完的讨论。`authorization` 引用当前对话中适用的授权原话，`reason` 写明关闭依据。按用户限定的项目、问题类别、期限和例外逐一判断。服务端检查状态、最新消息和非空授权记录，授权原话的真实性和适用范围由调用者核对。例子中“这轮只把已修正的错别字关掉”不涵盖定义争议或实验设计。用户仅要求改稿或回复时不得推断关闭许可。
 - 用户明确要求时用 `reopen_thread({project,thread,last})` 重新开启讨论。关闭和重开也要回读状态。
+
+## 本地解码
+
+仅在原音没有可听副本时使用 [legacy_audio.py](../scripts/legacy_audio.py)。该脚本只解码，不识别语音。使用同一次 MCP 取回的音频块，在内存中执行，避免下载到文件。在 `functions.exec` 中把原音块作为 `block` 使用。解码失败或输出缺失时停止，不打印原始返回内容。
+
+```js
+const p = await tools.exec_command({
+  cmd: 'stty -echo && python3 ~/.agents/skills/reviewable-sites/scripts/legacy_audio.py',
+  tty: true, yield_time_ms: 1000
+})
+if (!p.session_id || !p.output.includes('READY')) throw Error('本地解码器不可用')
+const send = chars => tools.write_stdin({
+  session_id: p.session_id, chars, yield_time_ms: 1500, max_output_tokens: 1050000
+})
+const count = Number((await send(block.data.match(/.{1,768}/g).join('\n')+'\nEND\n')).output.trim())
+if (!Number.isInteger(count) || count < 1 || count > 25) throw Error('未能读取完整音频')
+for (let i=0; i<count; i++) {
+  const data = (await send('NEXT\n')).output.trim()
+  if (!/^UklG[A-Za-z0-9+/=]+$/.test(data)) throw Error('音频分段不完整')
+  audio({type:'audio',mimeType:'audio/wav',data})
+  if (i+1<count) await yield_control()
+}
+```

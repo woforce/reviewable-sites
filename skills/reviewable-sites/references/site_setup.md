@@ -28,7 +28,7 @@
 
 1. 用 `list_projects` 核对项目标识。在当前会话执行 `node ~/Documents/ChatGPT/reviewable-sites/listener/bind.mjs guide`，将 `guide` 换成该内容站标识。命令读取本轮环境里的 `CODEX_THREAD_ID`。返回侧聊 ID 就复用。
 2. 仅当返回 `NOT_BOUND` 时，调用原生 `codex_app.create_side_chat`，提示为“这是用户要求的 Review Desk 即时评审专用侧聊。请只回复已就绪，不操作网页或文件。”取返回的真实侧聊 ID，执行 `node ~/Documents/ChatGPT/reviewable-sites/listener/bind.mjs guide <侧聊ID>`，确认回读成功。不要复用其他项目、其他来源或用户的私人侧聊。
-3. 失败时报告具体原因，不重试创建普通分支，不在主线程插入问题。桌面端持有侧聊时，请求进入该侧聊自己的 Codex 队列。已有专用侧聊的不同讨论按讨论 ID 独立取原文和回帖，不引用其他讨论内容。
+3. 绑定命令核验成功后会重排同一项目、同一来源过去 24 小时内仍是最后一条用户留言的侧聊占用错误。回读核对原讨论，用户不必重复留言。已关闭、被新消息替代或其他错误都不重试。失败时报告具体原因，不创建普通分支，不把问题排进主线程。桌面端持有侧聊时，请求进入该侧聊自己的 Codex 队列。不同讨论按讨论 ID 独立处理。
 
 ### 来源与即时答复
 
@@ -43,15 +43,18 @@
 | 读取和跳转 | `await listThreads()` 返回本站讨论。`linkedThread(threads)` 根据当前网址的查询参数 `review` 找出目标或返回 `null`。动态页面先载入对应内容。支持从原文打开讨论和从讨论定位原文。 |
 | 选区与整块评论 | `createAnchor(root, {block, title, version}, range)` 接受正文元素、稳定的区块标识、标题、内容版本和浏览器选区 Range。整块评论省略 range。空选区或跨区块返回 `null`，不要误发为整块评论。可在正文内用 `data-review-ignore` 排除非正文。 |
 | 改稿后定位 | `locateAnchor(root, thread.anchor, version)` 返回可供站点绘制划线或处理点击的 Range。整块评论按 `anchor.block` 定位。引用无法可靠匹配时保留 `anchor.quote`，提示原文已变化。重复语句要避免错挂。 |
-| 录音与上传 | 用户发起后 `const rec = await startRecording()`。`rec.stop()` 和 `rec.result` 返回同一个原音文件的 Promise。监听 `result` 以处理自动停止，离开时停止录音。已选文件可提前 `await validateAudio(file)`。提供试听、移除和上传，提交前不转文字。 |
+| 录音与上传 | 用户发起后 `const rec = await startRecording()`，`rec.stop()` 和 `rec.result` 返回同一个原音文件的 Promise。监听 `result` 以处理自动停止，离开时停止录音。使用 `await validateAudio(file)` 解码，`submitReview` 同时上传原始 File 和可分段收听的 PCM 副本，解码失败保留草稿并提示。提供试听、移除和上传，提交前不转文字。 |
 | 发表与追问 | `await submitReview('new', {anchor, text, audio, instant})` 或 `await submitReview('reply', {thread, text, audio, instant})`。文字与录音至少一项。`audio` 为原始 File，`instant` 为本次勾选值。成功返回 `{ok, thread, last, status}`，其中 `thread` 为编号。 |
 | 即时进度 | 提交或重新打开仍在等待的讨论时调用 `const stop = watchInstant(threadId, onChange)`。用返回的讨论数组更新页面并保留草稿，若回调参数为 `null` 提示刷新核对。显示 `thread.instant?.error`。卸载时调用 `stop()`。 |
 | 收听与查看答复 | 逐条呈现 `thread.messages` 的作者、内容和时间。`audioUrl(message)` 返回原音同源地址或 `null`。有 `transcript` 时让用户能查看对应转写。将正文、引用和转写作为纯文本处理。 |
+| 对回复点赞、点踩 | 每条 `role=codex` 消息都能单独评价。根据 `message.reaction` 恢复选择，调用 `await setReaction(thread.id, message.id, reaction)`，参数取 `up`、`down`、`null`（取消）。允许切换，用 `aria-pressed` 表示选择。提交失败保留原值和输入草稿。不要改动讨论状态。 |
 | 关闭与重开 | 用户操作时调用 `await submitReview('close', {thread})` 或 `await submitReview('reopen', {thread})`。只区分未关闭和已关闭，保留关闭人和原因。模型代为关闭另走授权后的 MCP 工具。 |
 
 传入的 `thread` 是用户看到的完整讨论快照。写后重新读取。遇到 409 或写入结果不明确时保留草稿，刷新并核对最新消息，不自动重发。保留未发表内容，避免重复提交。
 
 ## 验收
+
+- 在同一讨论选两条回复，验证点赞、点踩、切换、取消与刷新，检查操作互不影响。已关闭讨论仍能评价。
 
 - 在私有预览或隔离的本地测试环境，用模拟数据检查同一短语出现两次、文字移动或删除、划线回跳、评论列表、追加留言、关闭和重开。页面版本升级保持同一内容块标识。刷新后评论仍在。
 - 浏览器录音界面限制每条 10 分钟、12 MiB，支持停止、试听、上传与移除。保留原始音频。检查插件返回音频、转写随 Codex 的回复展示。

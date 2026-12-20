@@ -1,6 +1,68 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { linkedThread, submitReview, watchInstant } from './skills/reviewable-sites/assets/review_core.js';
+import { linkedThread, setReaction, submitReview, validateAudio, watchInstant } from './skills/reviewable-sites/assets/review_core.js';
+
+test('set, change or clear feedback on one reply without submitting a message', async t => {
+  const sent = [];
+  t.mock.method(globalThis,'fetch',async (url,{body})=>{
+    assert.equal(url,'/api/reviews');
+    sent.push(Object.fromEntries(body));
+    return Response.json({ok:true,reaction:body.get('reaction')||null});
+  });
+  for (const reaction of ['up','down',null]) {
+    assert.equal((await setReaction('t','m',reaction)).reaction,reaction);
+  }
+  assert.throws(()=>setReaction('t','m','other'));
+  assert.deepEqual(sent,['up','down',''].map(reaction=>({action:'react',thread:'t',message:'m',reaction})));
+});
+
+test('voice retains original bytes and sends cached 12 kHz mono PCM16LE with comments and replies', async t => {
+  const audio = new File([Uint8Array.of(1,2,3)], 'voice.webm', {type:'audio/webm;codecs=opus'});
+  const channels = [Float32Array.of(1,-1,0.25,1), Float32Array.of(1,-1,0.75,-1)];
+  let decodes = 0;
+  globalThis.OfflineAudioContext = class {
+    constructor(n, length, sampleRate) { this.sampleRate = sampleRate; }
+    async decodeAudioData() {
+      decodes++;
+      return {sampleRate:this.sampleRate, length:4, numberOfChannels:2, getChannelData:i=>channels[i]};
+    }
+  };
+  globalThis.location = {href:'https://guide.example.org/'};
+  t.after(() => { delete globalThis.OfflineAudioContext; delete globalThis.location; });
+  const send = t.mock.method(globalThis, 'fetch', async (url, {body}) => {
+    const pcm = body.get('pcm');
+    assert.equal(pcm.name,'preview.pcm');
+    assert.equal(pcm.type,'application/octet-stream');
+    assert.deepEqual([...await pcm.bytes()], [255,127,0,128,0,64,0,0]);
+    assert.deepEqual(await body.get('audio').bytes(),await audio.bytes());
+    assert.equal(body.get('audio').type,audio.type);
+    return Response.json({ok:true});
+  });
+  await validateAudio(audio);
+  await submitReview('new',{anchor:{block:'a'},audio});
+  await submitReview('reply',{thread:{id:'a',messages:[{id:'m'}]},audio});
+  assert.equal(decodes,1);
+  assert.equal(send.mock.callCount(),2);
+});
+
+test('reject an undecodable or overlong recording before sending and preserve the draft', async t => {
+  globalThis.location = {href:'https://guide.example.org/'};
+  globalThis.OfflineAudioContext = class {
+    async decodeAudioData(buffer) {
+      if (buffer.byteLength === 1) throw Error('invalid audio');
+      return {sampleRate:12000, length:7200001};
+    }
+  };
+  t.after(() => { delete globalThis.OfflineAudioContext; delete globalThis.location; });
+  t.mock.method(globalThis,'fetch',()=>assert.fail('bad audio sent'));
+  for (const [data,error] of [['x',/无法解码/],['xx',/超过 10 分钟/]]) {
+    const audio = new File([data],'voice.mp4',{type:'audio/mp4'});
+    const draft = {anchor:{block:'a'},text:'保留文字',audio};
+    await assert.rejects(submitReview('new',draft),error);
+    assert.equal(draft.text,'保留文字');
+    assert.equal(draft.audio,audio);
+  }
+});
 
 test('each message uses its own tab URL and checkbox without changing the review link', async t => {
   const a = '11111111-1111-4111-8111-111111111111';
