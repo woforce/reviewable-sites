@@ -63,7 +63,7 @@ function fixture(t) {
     },
     async delete(key) { files.delete(key); },
   };
-  const env = { PROJECTS: JSON.stringify(projects), KEY_alpha: projects.alpha.key, KEY_beta: projects.beta.key, DB, BUCKET };
+  const env = { LISTENER_KEY: 'local-test', PROJECTS: JSON.stringify(projects), KEY_alpha: projects.alpha.key, KEY_beta: projects.beta.key, DB, BUCKET };
   const request = (path, init) => worker.fetch(new Request('https://hub.example.org' + path, init), env);
   function site(project, fields, { key = projects[project].key, audio } = {}) {
     const path = '/reviews/' + project + (audio ? '?audio=' + audio : '');
@@ -97,7 +97,10 @@ function fixture(t) {
     assert.equal(!!result.isError, expectError, name + ': ' + (result.content[0]?.text || ''));
     return result.content;
   }
-  return { site, post, threads, tool, rpc, files, db, request };
+  const listener = (input = {action:'claim'}, key = 'local-test') => request('/listener', {
+    method:'POST', headers:{'X-Listener-Key':key}, body:JSON.stringify(input),
+  });
+  return { site, post, threads, tool, rpc, files, db, request, listener };
 }
 
 const comment = { action: 'new', anchor: JSON.stringify(anchor), text: '补充指标的定义' };
@@ -237,4 +240,110 @@ test('one verified reply per review round, even with no new comment', async t =>
   assert.notEqual(first.last,second.last);
   assert.equal((await latest()).messages.length,3);
   assert.equal((await latest()).status,'open');
+});
+
+const source = 'aaaaaaaa-1111-2222-3333-444444444444';
+const fork = 'bbbbbbbb-1111-2222-3333-444444444444';
+const urgent = { ...comment, source, instant:'1' };
+
+test('only a claimed instant request can be answered, follow-up routes by opening session', async t => {
+  const { listener, post, threads, tool } = fixture(t);
+  const latest = async () => (await threads())[0];
+  await post(urgent);
+  const first = await latest();
+  assert.equal(first.status,'open');
+  assert.equal(first.messages[0].source,source);
+  const msg = first.messages[0].id;
+  assert.equal(first.instant.message,msg);
+  assert.equal(first.instant.state,'queued');
+  const args = { project:'alpha', ...cursor(first), instant:true, text:'即时解答' };
+  await tool('reply_to_comment',args,true);
+  assert.equal((await listener(undefined, 'wrong')).status,403);
+  const {job} = await (await listener()).json();
+  assert.deepEqual(job, {project:'alpha',thread:first.id,message:msg,source});
+  assert.equal((await latest()).instant.state,'running');
+  assert.deepEqual(await (await listener()).json(), {job:null});
+  await tool('reply_to_comment',args);
+  await tool('reply_to_comment',args);
+  const answered = await latest();
+  assert.equal(answered.messages.length,2);
+  assert.equal(answered.messages.at(-1).instant,true);
+  assert.equal(answered.status,'open');
+  assert.equal(answered.instant,undefined);
+  const formal = {project:'alpha',...cursor(answered),text:'正式回复',round:'first'};
+  await tool('reply_to_comment',formal);
+  await post({action:'reply',...cursor(await latest()),source:fork,instant:'1',text:'追问'});
+  const next = (await (await listener()).json()).job;
+  assert.equal(next.source,fork);
+  assert.equal(next.thread,first.id);
+  const error={action:'error',error:'未能验证侧边聊天归属'};
+  assert.equal((await listener({...job,...error})).status,409);
+  assert.equal((await listener({...next,...error})).status,200);
+  assert.equal((await latest()).instant.error,error.error);
+  await tool('reply_to_comment',{...args,last:next.message},true);
+  await post({action:'reply',...cursor(await latest()),text:'普通留言'});
+  assert.equal((await latest()).instant,undefined);
+  assert.equal((await (await listener()).json()).job,null);
+});
+
+test('missing source, timeouts, cancelled requests and stale completions never dispatch elsewhere', async t => {
+  const { post, threads, listener, tool, db } = fixture(t);
+  const latest = async () => (await threads())[0];
+  const expire = () => db.exec("UPDATE threads SET document=json_set(document,'$.instant.expires',0)");
+  await post({...urgent,source:'untrusted'});
+  assert.equal((await latest()).instant.state,'error');
+  assert.equal((await latest()).messages[0].text,urgent.text);
+  assert.equal((await (await listener()).json()).job,null);
+  const resend = async () => post({action:'reply',...cursor(await latest()),instant:'1',source,text:'问题'});
+  await resend();
+  expire();
+  assert.equal((await latest()).instant.state,'error');
+  assert.equal((await (await listener()).json()).job,null);
+  await resend();
+  const {job}=await (await listener()).json();
+  expire();
+  const reply = {project:'alpha',...cursor(await latest()),instant:true,text:'迟到的回答'};
+  await tool('reply_to_comment',reply,true);
+  assert.equal((await listener({...job,action:'error',error:'迟到'})).status,409);
+  await resend();
+  assert.ok((await (await listener()).json()).job);
+  const old=cursor(await latest());
+  await post({action:'close',...old});
+  assert.equal((await latest()).instant,undefined);
+  await post({action:'reopen',...old});
+  await tool('reply_to_comment',{...reply,...old},true);
+  await resend();
+  const last=cursor(await latest());
+  await post({action:'reply',...last,text:'普通新追问'});
+  await tool('reply_to_comment',{...reply,...last},true);
+  assert.equal((await (await listener()).json()).job,null);
+});
+
+test('an instant answer never hides earlier untranscribed voice questions', async t => {
+  const { post, threads, listener, tool } = fixture(t);
+  const latest = async () => (await threads())[0];
+  const voice = new File([wav], 'v.wav', {type:'audio/wav'});
+  await post({...comment,audio:voice});
+  await post({action:'reply',...cursor(await latest()),source,instant:'1',audio:voice});
+  const {job}=await (await listener()).json();
+  const instant={...cursor(await latest()),project:'alpha',text:'即时',instant:true};
+  await tool('reply_to_comment',instant,true);
+  await tool('reply_to_comment',{...instant,transcript:'第二条'});
+  const [open]=JSON.parse((await tool('list_open_reviews',{project:'alpha'}))[0].text);
+  assert.equal(open.thread,job.thread);
+  assert.deepEqual(open.audio,[(await latest()).messages[0].id]);
+  const formal={...cursor(await latest()),project:'alpha',text:'正式答复'};
+  await tool('reply_to_comment',formal,true);
+  await tool('reply_to_comment',{...formal,transcript:'第一条'});
+  await tool('reply_to_comment',{...formal,...cursor(await latest()),text:'下一轮'});
+});
+
+test('desk links retain the opening session only', async t => {
+  const {request,post}=fixture(t);
+  await post({...comment,source});
+  const dashboard = async query => (await request('/'+query,{headers:{'oai-authenticated-user-id':'owner'}})).text();
+  const page=await dashboard('?codex_thread='+fork);
+  assert.ok(page.includes('codex_thread='+fork+'&amp;review='));
+  assert.ok(!page.includes(source));
+  assert.ok(!(await dashboard('')).includes('codex_thread='));
 });
