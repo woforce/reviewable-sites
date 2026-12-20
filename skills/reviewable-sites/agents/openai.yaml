@@ -1,4 +1,4 @@
 interface:
   display_name: "网页评审 · Review Desk"
   short_description: "为私有网页接入划线和语音评审，逐条回复评论并跟进修改"
-  default_prompt: "用 $reviewable-sites 检查指定网页的新评论，听取原音，按意见改稿并逐条回复。"
+  default_prompt: "用 $reviewable-sites 处理指定网页全部未关闭讨论，听取原音，按意见改稿，在原处逐条回复并回读。"

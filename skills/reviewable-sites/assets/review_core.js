@@ -16,6 +16,23 @@ export async function listThreads() {
   return (await request()).threads
 }
 
+// Poll only while an instant request is outstanding. Never replace a user's draft.
+export function watchInstant(threadId, onChange) {
+  let stopped = false
+  const until = Date.now() + 430000
+  async function check() {
+    let threads
+    try { threads = await listThreads() } catch { threads = null }
+    if (stopped) return
+    const job = threads?.find(t => t.id === threadId)?.instant
+    if (!job || job.state === 'error') return onChange(threads)
+    if (Date.now() >= until) return onChange(null)
+    timer = setTimeout(check, 3000)
+  }
+  let timer = setTimeout(check, 1500)
+  return () => { stopped = true; clearTimeout(timer) }
+}
+
 export function linkedThread(threads) {
   const id = new URL(location.href).searchParams.get('review')
   return threads.find(t => t.id === id) ?? null
@@ -26,7 +43,7 @@ export function audioUrl(message) {
 }
 
 // Use the snapshot the reviewer actually saw. Never advance "last" on a conflict.
-export async function submitReview(action, {anchor, thread, text = '', audio}) {
+export async function submitReview(action, {anchor, thread, text = '', audio, instant = false}) {
   const body = new FormData()
   body.set('action', action)
   if (action === 'new') {
@@ -39,6 +56,10 @@ export async function submitReview(action, {anchor, thread, text = '', audio}) {
   if (action === 'new' || action === 'reply') {
     if (!text.trim() && !audio) throw new Error('需要文字或录音')
     if (text.trim().length > 5000) throw new Error('评论超过 5000 字')
+    // Each browser tab has its own origin chat, even when two forks view the same site.
+    const source = new URL(location.href).searchParams.get('codex_thread')
+    if (source) body.set('source', source)
+    if (instant) body.set('instant', '1')
     body.set('text', text.trim())
     if (audio) {
       await validateAudio(audio)
