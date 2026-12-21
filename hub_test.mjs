@@ -358,7 +358,9 @@ test('rating an earlier answer preserves a pending task, its retry and its event
   await listener({...job,action:'error',code:'busy'});
   await post({...react,reaction:'up'});
   assert.equal((await (await listener({...job,action:'retryBound'})).json()).requeued,1);
-  assert.deepEqual((await (await listener()).json()).job,job);
+  const retried = (await (await listener()).json()).job;
+  assert.ok(retried.startedAt >= job.startedAt);
+  assert.deepEqual({...retried,startedAt:job.startedAt},job);
   await post({...react,reaction:'down'});
   await tool('reply_to_comment',{project:'alpha',...cursor(queued),text:'即时答复',instant:true});
   const result=await latest();
@@ -389,7 +391,9 @@ test('a verified binding retries only the exact busy message once and preserves 
   assert.equal(queued.instant.state,'queued');
   assert.deepEqual(queued.messages,first.messages);
   assert.equal(files.size,1);
-  assert.deepEqual((await (await listener()).json()).job,job);
+  const retried = (await (await listener()).json()).job;
+  assert.ok(retried.startedAt >= job.startedAt);
+  assert.deepEqual({...retried,startedAt:job.startedAt},job);
   assert.equal((await (await listener(retry)).json()).requeued,0);
   await tool('reply_to_comment',{project:job.project,thread:job.thread,last:job.message,text:'已恢复',transcript:'录音',instant:true});
   assert.equal((await (await listener(retry)).json()).requeued,0);
@@ -440,7 +444,8 @@ test('only a claimed instant request can be answered, follow-up routes by openin
   await tool('reply_to_comment',args,true);
   assert.equal((await listener(undefined, 'wrong')).status,403);
   const {job} = await (await listener()).json();
-  assert.deepEqual(job, {project:'alpha',thread:first.id,message:msg,source});
+  assert.deepEqual(job, {project:'alpha',thread:first.id,message:msg,source,totalParts:0,startedAt:(await latest()).instant.startedAt});
+  assert.ok(Number.isSafeInteger(job.startedAt));
   assert.equal((await latest()).instant.state,'running');
   assert.deepEqual(await (await listener()).json(), {job:null});
   await tool('reply_to_comment',args);
@@ -466,37 +471,140 @@ test('only a claimed instant request can be answered, follow-up routes by openin
   assert.equal((await (await listener()).json()).job,null);
 });
 
-test('missing source, timeouts, cancelled requests and stale completions never dispatch elsewhere', async t => {
-  const { post, threads, listener, tool, db } = fixture(t);
+test('no source never dispatches, close cancels all work and reopen never revives it', async t => {
+  const { post, threads, listener, tool } = fixture(t);
   const latest = async () => (await threads())[0];
-  const expire = () => db.exec("UPDATE threads SET document=json_set(document,'$.instant.expires',0)");
   await post({...urgent,source:'untrusted'});
   assert.equal((await latest()).instant.state,'error');
   assert.equal((await latest()).messages[0].text,urgent.text);
   assert.equal((await (await listener()).json()).job,null);
   const resend = async () => post({action:'reply',...cursor(await latest()),instant:'1',source,text:'问题'});
   await resend();
-  expire();
-  assert.equal((await latest()).instant.state,'error');
-  assert.equal((await (await listener()).json()).job,null);
-  await resend();
   const {job}=await (await listener()).json();
-  expire();
-  const reply = {project:'alpha',...cursor(await latest()),instant:true,text:'迟到的回答'};
-  await tool('reply_to_comment',reply,true);
-  assert.equal((await listener({...job,action:'error',error:'迟到'})).status,409);
   await resend();
-  assert.ok((await (await listener()).json()).job);
   const old=cursor(await latest());
   await post({action:'close',...old});
   assert.equal((await latest()).instant,undefined);
   await post({action:'reopen',...old});
-  await tool('reply_to_comment',{...reply,...old},true);
-  await resend();
-  const last=cursor(await latest());
-  await post({action:'reply',...last,text:'普通新追问'});
-  await tool('reply_to_comment',{...reply,...last},true);
   assert.equal((await (await listener()).json()).job,null);
+  assert.deepEqual(await (await listener({...job,action:'status'})).json(),{running:false});
+  assert.equal((await listener({...job,action:'progress',stage:'thinking'})).status,409);
+  assert.equal((await listener({...job,action:'error',error:'迟到'})).status,409);
+  await tool('reply_to_comment',{project:'alpha',thread:job.thread,last:job.message,instant:true,text:'迟到'},true);
+});
+
+test('long voice jobs report progress without expiring or invalidating concurrent comments', async t=>{
+  const {post,threads,listener,tool,db,BUCKET}=fixture(t);
+  const voice=new File([wav],'a.wav',{type:'audio/wav'});
+  const latest=async ()=>(await threads())[0];
+  const now=t.mock.method(Date,'now',()=>1700000000000);
+  await post({...urgent,audio:voice,pcm:new File([new Uint8Array(378*24000)],'copy.pcm')});
+  db.exec("UPDATE threads SET document=json_set(document,'$.instant.expires',0)");
+  now.mock.mockImplementation(()=>1700003600000);
+  const {job}=await (await listener()).json();
+  assert.equal(job.totalParts,16);
+  assert.equal(job.startedAt,Date.now());
+  const progress=partsDone=>listener({...job,action:'progress',stage:'listening',partsDone});
+  for (const done of [-1,17,1.5]) assert.equal((await progress(done)).status,400);
+  assert.equal((await listener({...job,action:'progress',stage:'arbitrary'})).status,400);
+  assert.equal((await listener({...job,action:'progress',message:fork,stage:'thinking'})).status,409);
+  assert.ok((await progress(14)).ok);
+  now.mock.mockImplementation(()=>1700010800000);
+  assert.ok((await progress(12)).ok);
+  const original=(await latest()).instant;
+  assert.equal(original.stage,'listening');
+  assert.equal(original.partsDone,14);
+  assert.equal(original.totalParts,16);
+  assert.deepEqual(await (await listener({...job,action:'status'})).json(),{running:true});
+  const put=BUCKET.put;
+  BUCKET.put=async (...args)=>{assert.ok((await progress(15)).ok);return put(...args)};
+  await post({action:'reply',...cursor(await latest()),text:'普通追问',audio:voice});
+  assert.equal((await latest()).instant.partsDone,15);
+  assert.ok((await progress(16)).ok);
+  for(const stage of ['thinking','writing']) {
+    assert.ok((await listener({...job,action:'progress',stage})).ok);
+    assert.equal((await latest()).instant.stage,stage);
+    assert.equal((await latest()).instant.partsDone,16);
+  }
+  const reply={project:'alpha',thread:job.thread,last:job.message,instant:true,text:'第一段回答'};
+  await tool('reply_to_comment',reply,true);
+  await tool('reply_to_comment',{...reply,transcript:'长录音的转写'});
+  const after=await latest();
+  assert.equal(after.messages.at(-1).replyTo,job.message);
+  assert.equal(after.instant,undefined);
+  assert.deepEqual(JSON.parse((await tool('list_open_reviews',{project:'alpha'}))[0].text)[0].audio,[after.messages[1].id]);
+});
+
+test('follow-ups queue before and during execution, each answer targets its own message exactly once',async t=>{
+  const {post,threads,listener,tool}=fixture(t);
+  const latest=async ()=>(await threads())[0];
+  const send=async (text,src,voice=false)=>{
+    const item={action:'reply',...cursor(await latest()),text,source:src,instant:'1'};
+    if(voice)item.audio=new File([wav],'v.wav',{type:'audio/wav'});
+    await post(item);
+    return (await latest()).messages.at(-1).id;
+  };
+  await post(urgent);
+  const original=cursor(await latest());
+  const second=await send('第二条',fork,true);
+  const claim=async ()=>(await (await listener()).json()).job;
+  const first=await claim();
+  assert.equal(first.message,original.last);
+  const third=await send('第三条',source);
+  assert.equal((await latest()).instant.waiting,2);
+  assert.equal(await claim(),null);
+  const a={project:'alpha',...original,text:'答复一'};
+  await tool('reply_to_comment',a,true);
+  const firstReply={...a,instant:true};
+  const ack=JSON.parse((await tool('reply_to_comment',firstReply))[0].text);
+  assert.equal((await latest()).instant.message,second);
+  assert.equal((await latest()).instant.waiting,1);
+  const next=await claim();
+  assert.equal(next.message,second);
+  assert.equal(next.source,fork);
+  assert.equal(next.totalParts,1);
+  await tool('reply_to_comment',{...firstReply,last:second,text:'答复二'},true);
+  await tool('reply_to_comment',{...firstReply,last:second,text:'答复二',transcript:'语音二'});
+  assert.equal((await claim()).message,third);
+  assert.equal(JSON.parse((await tool('reply_to_comment',firstReply))[0].text).last,ack.last);
+  await tool('reply_to_comment',{...firstReply,text:'重复提交不同内容'},true);
+  await tool('reply_to_comment',{...firstReply,last:third,text:'答复三'});
+  const after=await latest();
+  assert.equal(after.instant,undefined);
+  assert.equal(await claim(),null);
+  assert.deepEqual(after.messages.filter(m=>m.instant).map(m=>m.replyTo),[original.last,second,third]);
+});
+
+test('claim skips occupied sources for this project, checking the queued message instead of the latest',async t=>{
+  const {post,threads,listener}=fixture(t);
+  const claim=async exclude=>(await (await listener({action:'claim',exclude})).json()).job;
+  await post(urgent);
+  const [original]=await threads();
+  await post({action:'reply',...cursor(original),source:fork,instant:'1',text:'不同来源的最新追问'});
+  await post(urgent,'beta');
+  await post({...urgent,source:fork});
+  const blocked=['alpha:'+source];
+  const ready=[await claim(blocked),await claim(blocked)];
+  assert.deepEqual(ready.map(j=>j.project+':'+j.source).sort(),['alpha:'+fork,'beta:'+source]);
+  assert.equal(await claim(blocked),null);
+  assert.equal((await claim()).message,original.messages[0].id);
+  assert.equal((await listener({action:'claim',exclude:Array(4).fill('bad')})).status,400);
+});
+
+test('a failed job records its reason and does not block the next message',async t=>{
+  const {post,threads,listener}=fixture(t);
+  await post(urgent);
+  const {job}=await (await listener()).json();
+  await post({action:'reply',thread:job.thread,last:job.message,instant:'1',source:fork,text:'下一条'});
+  const error='侧聊的本轮任务已中断。';
+  assert.ok((await listener({...job,action:'error',error})).ok);
+  const [thread]=await threads();
+  assert.equal(thread.messages[0].instantError,error);
+  assert.equal(thread.instant.state,'queued');
+  const next=(await (await listener()).json()).job;
+  assert.equal(next.message,thread.messages[1].id);
+  assert.equal(next.source,fork);
+  assert.equal((await listener({...job,action:'error',error})).status,409);
 });
 
 test('an instant answer never hides earlier untranscribed voice questions', async t => {

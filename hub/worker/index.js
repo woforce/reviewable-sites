@@ -30,11 +30,9 @@ function readDocument(row) {
   const t=JSON.parse(row.document);
   // Earlier versions split open discussions into two statuses. Preserve all messages.
   if (t.status!=='closed') t.status='open';
-  const job=t.instant;
-  if (job?.expires <= Date.now()) {
-    t.instant={state:'error',message:job.message,error:job.state==='queued'
-      ? '等待超时，请检查 Mac 监听程序是否在线。'
-      : '侧边聊天未及时答复，请核对后重试。'};
+  if (t.instant) {
+    delete t.instant.expires;
+    t.instant.waiting=t.instantQueue?.length||0;
   }
   return t;
 }
@@ -51,38 +49,73 @@ async function load(env, project, id) {
 function receipt(t) {
   return {ok:true,thread:t.id,last:t.messages.at(-1).id,status:t.status};
 }
-async function save(env,project,t,revision,updated) {
+async function save(env,project,t,revision,updated,keepJob=false) {
+  // A follow-up may finish uploading after the listener has advanced progress.
+  const body=keepJob ? "json_set(?,'$.instant',json_extract(document,'$.instant'))" : '?';
   const doc=JSON.stringify(t);
   const stmt=revision===0
     ? env.DB.prepare('INSERT INTO threads (project,id,updated,revision,document) VALUES (?,?,?,1,?)').bind(project,t.id,updated,doc)
-    : env.DB.prepare('UPDATE threads SET updated=COALESCE(?,updated),document=?,revision=revision+1 WHERE project=? AND id=? AND revision=?').bind(updated??null,doc,project,t.id,revision);
+    : env.DB.prepare(`UPDATE threads SET updated=COALESCE(?,updated),document=${body},revision=revision+1 WHERE project=? AND id=? AND revision=?`).bind(updated??null,doc,project,t.id,revision);
   const result=await stmt.run();
   if (!result.meta.changes) stale();
 }
 function running(t,message) {
-  return t.status==='open' && t.messages.at(-1).id===message &&
-    t.instant?.state==='running' && t.instant.message===message;
+  return t.status==='open' && t.instant?.state==='running' && t.instant.message===message;
+}
+function advance(t, failure) {
+  const message=t.instantQueue?.shift();
+  if (failure && message) t.messages.find(m=>m.id===t.instant.message).instantError=failure.error;
+  if (!t.instantQueue?.length) delete t.instantQueue;
+  if (message) t.instant={state:'queued',message};
+  else if (failure) t.instant={state:'error',message:t.instant.message,...failure};
+  else delete t.instant;
+}
+// Only transition this job. Progress must not invalidate a pending form submission.
+async function updateJob(env,project,id,state,job) {
+  const r=await env.DB.prepare(`UPDATE threads SET document=json_set(document,'$.instant',json(?))
+    WHERE project=? AND id=? AND json_extract(document,'$.instant.state')=?
+    AND json_extract(document,'$.instant.message')=?`)
+    .bind(JSON.stringify(job),project,id,state,job.message).run();
+  if (!r.meta.changes) stale();
 }
 async function listener(req,env) {
   if (!env.LISTENER_KEY || req.headers.get('x-listener-key')!==env.LISTENER_KEY) fail('监听器认证失败。',403);
   const input=await req.json().catch(()=>fail('请求格式无效。'));
   if (input?.action==='claim') {
-    const row=await env.DB.prepare("SELECT project,revision,document FROM threads WHERE json_extract(document,'$.instant.state')='queued' AND json_extract(document,'$.instant.expires')>? ORDER BY updated LIMIT 1").bind(Date.now()).first();
+    const exclude=input.exclude??[];
+    if (!Array.isArray(exclude) || exclude.length>3 || exclude.some(x=>typeof x!=='string')) fail('无效的忙碌会话列表。');
+    const row=await env.DB.prepare(`SELECT project,document FROM threads
+      WHERE json_extract(document,'$.instant.state')='queued' AND NOT EXISTS (
+        SELECT 1 FROM json_each(document,'$.messages') m
+        WHERE json_extract(m.value,'$.id')=json_extract(document,'$.instant.message')
+          AND project||':'||json_extract(m.value,'$.source') IN (SELECT value FROM json_each(?))
+      ) ORDER BY updated LIMIT 1`).bind(JSON.stringify(exclude)).first();
     if (!row) return json({job:null});
-    const t=readDocument(row), last=t.messages.at(-1);
-    if (t.status!=='open' || t.instant?.state!=='queued' || t.instant.message!==last.id || !sourceId(last.source)) stale();
-    t.instant={state:'running',message:last.id,expires:Date.now()+300000};
-    await save(env,row.project,t,row.revision);
-    return json({job:{project:row.project,thread:t.id,message:last.id,source:last.source}});
+    const t=readDocument(row), msg=t.messages.find(m=>m.id===t.instant.message);
+    if (t.status!=='open' || msg?.role!=='user' || !sourceId(msg.source)) stale();
+    const totalParts=msg.audioParts || (msg.hasAudio?1:0), startedAt=Date.now();
+    await updateJob(env,row.project,t.id,'queued',{state:'running',message:msg.id,startedAt,totalParts,partsDone:0});
+    return json({job:{project:row.project,thread:t.id,message:msg.id,source:msg.source,startedAt,totalParts}});
   }
-  if (input?.action==='error') {
+  if (['status','progress','error'].includes(input?.action)) {
     const {project}=projectInfo(env,input.project);
     const {thread:t,revision}=await load(env,project,input.thread);
-    if (!running(t,input.message)) stale();
-    t.instant=input.code==='busy'
-      ? {state:'error',message:input.message,code:'busy',error:'来源会话尚未绑定评审侧聊，绑定后会自动重试。'}
-      : {state:'error',message:input.message,error:field(input.error,500)};
-    await save(env,project,t,revision);
+    const active=running(t,input.message);
+    if (input.action==='status') return json({running:active});
+    if (!active) stale();
+    if (input.action==='progress') {
+      const {stage,partsDone=t.instant.partsDone||0}=input;
+      if (!['listening','thinking','writing'].includes(stage) || !Number.isInteger(partsDone)
+        || partsDone<0 || partsDone>(t.instant.totalParts||0)) fail('无效的执行进度。');
+      if (partsDone>=(t.instant.partsDone||0)) {
+        await updateJob(env,project,t.id,'running',{...t.instant,stage,partsDone});
+      }
+    } else {
+      advance(t,input.code==='busy'
+        ? {code:'busy',error:'来源会话尚未绑定评审侧聊，绑定后会自动重试。'}
+        : {error:field(input.error,500)});
+      await save(env,project,t,revision);
+    }
     return json({ok:true});
   }
   if (input?.action==='retryBound') {
@@ -92,7 +125,7 @@ async function listener(req,env) {
     const now=Date.now();
     // Compare and requeue atomically. A repeated bind, new message or close makes the row ineligible.
     const result=await env.DB.prepare(`UPDATE threads SET revision=revision+1,
-      document=json_set(document,'$.instant',json_object('state','queued','message',json_extract(document,'$.instant.message'),'expires',?))
+      document=json_set(document,'$.instant',json_object('state','queued','message',json_extract(document,'$.instant.message')))
       WHERE project=? AND json_extract(document,'$.status')='open'
         AND json_extract(document,'$.instant.state')='error'
         AND (json_extract(document,'$.instant.code')='busy' OR
@@ -102,7 +135,7 @@ async function listener(req,env) {
         AND json_extract(document,'$.messages[#-1].role')='user'
         AND json_extract(document,'$.messages[#-1].created') BETWEEN ? AND ?
         ${target ? "AND id=? AND json_extract(document,'$.instant.message')=?" : ''}`)
-      .bind(now+120000,project,source,new Date(now-86400000).toISOString(),new Date(now).toISOString(),
+      .bind(project,source,new Date(now-86400000).toISOString(),new Date(now).toISOString(),
         ...(target ? [input.thread,input.message] : [])).run();
     return json({ok:true,requeued:result.meta.changes});
   }
@@ -179,17 +212,22 @@ async function change(env, project, role, input) {
     if (!result.meta.changes) stale();
     return {ok:true,reaction:reaction||null};
   }
-  const prev = t.messages.at(-1);
-  const reply = role==='codex' && action==='reply';
-  const round = reply ? field(input.round,128,true).trim() : '';
-  if (reply && prev.role==='codex' && (prev.replyTo===input.last || (round && prev.round===round))) {
-    if ((prev.round||'')!==round || !!prev.instant!==!!input.instant ||
-        prev.text!==input.text.trim() || prev.transcript!==(input.transcript||'').trim()) stale();
-    return receipt(t);
+  const prev=t.messages.at(-1), job=t.instant;
+  const reply=role==='codex' && action==='reply';
+  const immediate=reply && input.instant;
+  const round=reply ? field(input.round,128,true).trim() : '';
+  const repeated=reply && prev.role==='codex' && (prev.replyTo===input.last || (round && prev.round===round));
+  const sent=immediate ? t.messages.find(m=>m.instant && m.replyTo===input.last) : repeated && prev;
+  if (sent) {
+    if ((sent.round||'')!==round || !!sent.instant!==!!input.instant ||
+        sent.text!==input.text.trim() || sent.transcript!==(input.transcript||'').trim()) stale();
+    return {...receipt(t),last:sent.id};
   }
-  if (!fresh && prev.id !== input.last) stale();
-  if (reply && input.instant && !running(t,input.last)) stale();
-  delete t.instant;
+  if (!fresh && (immediate ? !running(t,input.last) : prev.id!==input.last)) stale();
+  if (job?.state==='error') {
+    if (role==='user' && action==='reply') t.messages.find(m=>m.id===job.message).instantError=job.error;
+    delete t.instant;
+  }
   let audioKey;
   const {audio,pcm}=input;
   if (fresh || action==='reply') {
@@ -198,7 +236,7 @@ async function change(env, project, role, input) {
     const transcript = role==='codex' ? field(input.transcript,32000,true).trim() : '';
     if (!text && !input.audio) fail('请写下评论或添加录音。');
     if (role==='codex') {
-      if ((input.instant ? prev.hasAudio : missingAudio(t).length) && !transcript) fail('请在回复中附上本轮语音转写。');
+      if ((immediate ? t.messages.find(m=>m.id===input.last).hasAudio : missingAudio(t).length) && !transcript) fail('请在回复中附上本轮语音转写。');
     }
     const id = crypto.randomUUID();
     if (pcm!==undefined && (!audio || !pcm?.size || pcm.size%2 || pcm.size>601*bytesPerSecond))
@@ -211,13 +249,21 @@ async function change(env, project, role, input) {
     if (pcm) msg.audioParts=Math.ceil(pcm.size/partBytes);
     if (role==='user') {
       msg.source=sourceId(input.source);
-      if (input.instant==='1') t.instant=msg.source
-        ? {state:'queued',message:id,expires:Date.now()+120000}
-        : {state:'error',message:id,error:'无法识别来源会话，请从 Codex 提供的链接重新打开。'};
+      if (input.instant==='1') {
+        if (!msg.source) {
+          const error='无法识别来源会话，请从 Codex 提供的链接重新打开。';
+          if (!t.instant) t.instant={state:'error',message:id,error};
+          else msg.instantError=error;
+        } else if (t.instant) (t.instantQueue??=[]).push(id);
+        else t.instant={state:'queued',message:id};
+      }
     } else {
-      msg.replyTo=prev.id;
+      msg.replyTo=input.last;
       if (round) msg.round=round;
-      if (input.instant) msg.instant=true;
+      if (immediate) {
+        msg.instant=true;
+        advance(t);
+      }
     }
     t.messages.push(msg);
   } else if (action==='close') {
@@ -225,6 +271,8 @@ async function change(env, project, role, input) {
     t.reason = role==='codex' ? field(input.reason,1000) : '';
     const authorization = role==='codex' ? field(input.authorization,1000) : '';
     t.closedBy = role;
+    delete t.instant;
+    delete t.instantQueue;
     t.status = 'closed';
     (t.history ??= []).push({role,action,created,reason:t.reason,authorization});
   } else if (action==='reopen') {
@@ -238,7 +286,7 @@ async function change(env, project, role, input) {
       await env.BUCKET.put(audioKey,await audio.arrayBuffer(),{httpMetadata:{contentType:audio.type.split(';')[0]}});
       if (pcm) await env.BUCKET.put(audioKey+'.pcm',await pcm.arrayBuffer());
     }
-    await save(env,project,t,revision,created);
+    await save(env,project,t,revision,created,job && job===t.instant);
   } catch (e) {
     if (audioKey) await Promise.all([env.BUCKET.delete(audioKey),pcm && env.BUCKET.delete(audioKey+'.pcm')]);
     throw e;
@@ -262,7 +310,7 @@ async function siteApi(req,env,url,project) {
 }
 
 const params = {
-  project:'Project returned by list_projects', thread:'Thread ID', last:'Latest message ID from a fresh read',
+  project:'Project returned by list_projects', thread:'Thread ID', last:'For instant replies use the claimed user message ID. Otherwise use the latest message ID from a fresh read.',
   message:'Voice message ID', text:'Specific changes, checks and answers to each point',
   part:'One-based segment number (default 1). Read each part separately through totalParts.',
   transcript:'Faithful transcription of all new voice comments, in order. Required if any contain audio.',
