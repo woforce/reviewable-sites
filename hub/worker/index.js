@@ -355,12 +355,17 @@ async function dashboard(env,req) {
   const all=groups.flatMap(p=>p.rows.map(r=>({...r,project:p}))).sort((a,b)=>b.updated.localeCompare(a.updated));
   const rows=all.map(r=>{
     const date=new Date(r.updated).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
-    return `<a class="row" data-state="${r.status}" href="${link(r.project.url,r.thread)}"><div><small>${esc(r.project.title)}　/　${esc(r.title)}</small>
+    return `<a class="row" data-state="${r.status}"${r.status==='open'?'':' hidden'} href="${link(r.project.url,r.thread)}"><div><small>${esc(r.project.title)}　/　${esc(r.title)}</small>
         ${r.quote?'<q>'+esc(r.quote)+'</q>':''}<p>${esc(r.preview||'语音评论')}</p></div>
         <div><span class="${r.status}">${statuses[r.status]}</span><time>${date}</time></div></a>`;
   }).join('');
   const projectsList=groups.map(p=>`<a class="project" href="${link(p.url)}"><b>${esc(p.title)}<i>↗</i></b><small>${p.rows.filter(r=>r.status!=='closed').length} 条未关闭</small></a>`).join('');
-  const tabs=Object.entries({all:'全部',...statuses}).map(([key,label])=>`<button type="button" data-filter="${key}" aria-pressed="${key==='all'}">${label} <em>${all.filter(r=>key==='all'||r.status===key).length}</em></button>`).join('');
+  const openCount=all.filter(r=>r.status==='open').length;
+  const counts={all:all.length, open:openCount, closed:all.length-openCount};
+  const tabs=Object.entries({all:'全部',...statuses}).map(([key,label])=>{
+    const selected=key==='open';
+    return `<button type="button" data-filter="${key}" aria-pressed="${selected}">${label} <em${selected?'':' hidden'}>${counts[key]}</em></button>`;
+  }).join('');
   return new Response(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>评审中心 · Review Desk</title>
   <style>
@@ -384,9 +389,21 @@ async function dashboard(env,req) {
   </style></head><body><header><div class="bar wrap"><b class="logo"><svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="#14655b" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h24v17H14l-7 6v-6H4Z"/><path d="M10 12h12m-12 5h7"/></svg>Review Desk</b><a href="${source?'/?codex_thread='+source:'/'}">刷新讨论</a></div></header>
   <div class="wrap"><h1>评审中心</h1><p class="sub">从各个网页收集的文字与语音评论。点开讨论，回到批注所在的原文。</p>
   <main><section><nav aria-label="按讨论状态筛选">${tabs}</nav>${rows}
-  <div id="empty" ${all.length?'hidden':''}><svg width="112" height="88" viewBox="0 0 112 88" fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="54" cy="44" r="40" fill="#e7f3ef"/><g transform="rotate(-6 53 51)" stroke="#17483f" stroke-width="2"><rect x="26" y="21" width="51" height="54" rx="5" fill="white"/><path d="M35 35h31M35 46h23m-23 11h19"/><path d="M35 48h20" stroke="#edc670" stroke-width="4"/></g><path fill="#16695e" d="M65 11h27q5 0 5 5v18q0 5-5 5H77l-9 7v-7h-3q-5 0-5-5V16q0-5 5-5"/><path stroke="white" stroke-width="2" d="M70 24v3m5-7v11m5-15v18m5-13v9m5-6v3"/></svg>
-  <b>${owner?'这里还没有讨论':'请用站点所有者账号打开'}</b><p class="sub">${owner?'打开项目，选中一句话即可开始评审。':'登录后即可查看私有批注。'}</p></div>
+  <div id="empty" ${openCount?'hidden':''}><svg width="112" height="88" viewBox="0 0 112 88" fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="54" cy="44" r="40" fill="#e7f3ef"/><g transform="rotate(-6 53 51)" stroke="#17483f" stroke-width="2"><rect x="26" y="21" width="51" height="54" rx="5" fill="white"/><path d="M35 35h31M35 46h23m-23 11h19"/><path d="M35 48h20" stroke="#edc670" stroke-width="4"/></g><path fill="#16695e" d="M65 11h27q5 0 5 5v18q0 5-5 5H77l-9 7v-7h-3q-5 0-5-5V16q0-5 5-5"/><path stroke="white" stroke-width="2" d="M70 24v3m5-7v11m5-15v18m5-13v9m5-6v3"/></svg>
+  <b>${owner?'当前筛选下暂无讨论':'请用站点所有者账号打开'}</b><p class="sub">${owner?'打开项目，选中一句话即可开始评审。':'登录后即可查看私有批注。'}</p></div>
   </section><aside><h2>我的项目</h2>${projectsList}<p class="sub">评审结束后，在 Codex 中说“请处理《网页评审使用指南》的评论，按原文逐条回复”。</p></aside></main></div>
-  <script>const buttons=document.querySelectorAll('[data-filter]');for(const b of buttons)b.onclick=()=>{for(const other of buttons) other.setAttribute('aria-pressed',String(b===other));let count=0;for(const row of document.querySelectorAll('[data-state]')){row.hidden=b.dataset.filter!=='all'&&row.dataset.state!==b.dataset.filter;if(!row.hidden)count++}document.getElementById('empty').hidden=count>0}</script>
+  <script>
+    const buttons=document.querySelectorAll('[data-filter]');
+    for(const b of buttons)b.onclick=()=>{
+      for(const other of buttons){
+        other.setAttribute('aria-pressed',String(b===other));
+        other.querySelector('em').hidden=b!==other;
+      }
+      for(const row of document.querySelectorAll('[data-state]')){
+        row.hidden=b.dataset.filter!=='all' && row.dataset.state!==b.dataset.filter;
+      }
+      document.getElementById('empty').hidden=Number(b.querySelector('em').textContent)>0;
+    }
+  </script>
   </body></html>`,{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'private, no-store'}});
 }

@@ -527,3 +527,25 @@ test('desk links retain the opening session only', async t => {
   assert.ok(!page.includes(source));
   assert.ok(!(await dashboard('')).includes('codex_thread='));
 });
+
+test('desk defaults to open threads, treats replies as messages and keeps closed history reachable', async t => {
+  const {request,post,threads,tool}=fixture(t);
+  const page=async()=> (await request('/',{headers:{'oai-authenticated-user-id':'owner'}})).text();
+  await post(comment);
+  const [one]=await threads();
+  await tool('reply_to_comment',{project:'alpha',...cursor(one),text:'已回复，仍需用户确认'});
+  await post({...comment,text:'另一条讨论'});
+  const two=(await threads()).find(item=>item.id!==one.id);
+  await post({action:'close',...cursor(two)});
+  const first=await page();
+  assert.match(first,/data-filter="open" aria-pressed="true">未关闭 <em>1<\/em>/);
+  assert.match(first,/data-filter="all" aria-pressed="false">全部 <em hidden>2<\/em>/);
+  assert.match(first,/data-filter="closed" aria-pressed="false">已关闭 <em hidden>1<\/em>/);
+  assert.match(first,/data-state="closed" hidden href="[^"]*review=/);
+  assert.match(first,/data-state="open" href="[^"]*review=/);
+  const latest=(await threads()).find(item=>item.id===one.id);
+  await post({action:'close',...cursor(latest)});
+  assert.match(await page(),/data-filter="open" aria-pressed="true">未关闭 <em>0<\/em>/);
+  await post({action:'reopen',...cursor(latest)});
+  assert.match(await page(),/data-filter="open" aria-pressed="true">未关闭 <em>1<\/em>/);
+});
