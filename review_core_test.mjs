@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { linkedThread, setReaction, submitReview, validateAudio, watchInstant } from './skills/reviewable-sites/assets/review_core.js';
+import { instantLabel, linkedThread, setReaction, submitReview, validateAudio, watchInstant } from './skills/reviewable-sites/assets/review_core.js';
 
 test('set, change or clear feedback on one reply without submitting a message', async t => {
   const sent = [];
@@ -119,3 +119,25 @@ test('stopping a watcher ignores an in-flight refresh and schedules no more work
   assert.equal(clearTimeout.mock.callCount(), 1);
   assert.equal(schedule.mock.callCount(), 1);
 });
+
+test('the browser keeps watching long tasks through a failed refresh and a queued follow-up', async t=>{
+  const clock=t.mock.method(Date,'now',()=>1000)
+  const schedule=t.mock.method(globalThis,'setTimeout',()=>1)
+  const first={id:'r',instant:{state:'running',startedAt:1000,totalParts:16,partsDone:14,waiting:1}}
+  const next={id:'r',instant:{state:'running',stage:'writing',startedAt:550000}}
+  const finished={id:'r',status:'open'}
+  const results=[null,first,next,finished]
+  t.mock.method(globalThis,'fetch',async()=>{
+    const item=results.shift()
+    if(!item)throw Error('offline')
+    return Response.json({threads:[item]})
+  })
+  const updates=[]
+  watchInstant('r',rows=>updates.push(rows[0]),rows=>updates.push(instantLabel(rows[0])))
+  clock.mock.mockImplementation(()=>601000)
+  for(let i=0;i<4;i++)await schedule.mock.calls.at(-1).arguments[0]()
+  assert.match(updates[0],/14\/16.*10 分.*1 条追问/)
+  assert.match(updates[1],/正在生成回复/)
+  assert.deepEqual(updates[2],finished)
+  assert.equal(schedule.mock.callCount(),4)
+})

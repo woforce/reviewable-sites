@@ -45,7 +45,7 @@
 | 改稿后定位 | `locateAnchor(root, thread.anchor, version)` 返回可供站点绘制划线或处理点击的 Range。整块评论按 `anchor.block` 定位。引用无法可靠匹配时保留 `anchor.quote`，提示原文已变化。重复语句要避免错挂。 |
 | 录音与上传 | 用户发起后 `const rec = await startRecording()`，`rec.stop()` 和 `rec.result` 返回同一个原音文件的 Promise。监听 `result` 以处理自动停止，离开时停止录音。使用 `await validateAudio(file)` 解码，`submitReview` 同时上传原始 File 和可分段收听的 PCM 副本，解码失败保留草稿并提示。提供试听、移除和上传，提交前不转文字。 |
 | 发表与追问 | `await submitReview('new', {anchor, text, audio, instant})` 或 `await submitReview('reply', {thread, text, audio, instant})`。文字与录音至少一项。`audio` 为原始 File，`instant` 为本次勾选值。成功返回 `{ok, thread, last, status}`，其中 `thread` 为编号。 |
-| 即时进度 | 提交或重新打开仍在等待的讨论时调用 `const stop = watchInstant(threadId, onChange)`。用返回的讨论数组更新页面并保留草稿，若回调参数为 `null` 提示刷新核对。显示 `thread.instant?.error`。卸载时调用 `stop()`。 |
+| 即时进度 | 调用 `const stop = watchInstant(threadId, onChange, onProgress)`。处理期间用 `onProgress` 更新 `instantLabel(thread)` 和新到的答复，避免重建输入框和播放器。完成或出错时 `onChange` 返回最新列表，展示当前错误和消息上的 `instantError`。卸载时调用 `stop()`。 |
 | 收听与查看答复 | 逐条呈现 `thread.messages` 的作者、内容和时间。`audioUrl(message)` 返回原音同源地址或 `null`。有 `transcript` 时让用户能查看对应转写。将正文、引用和转写作为纯文本处理。 |
 | 对回复点赞、点踩 | 每条 `role=codex` 消息都能单独评价。根据 `message.reaction` 恢复选择，调用 `await setReaction(thread.id, message.id, reaction)`，参数取 `up`、`down`、`null`（取消）。允许切换，用 `aria-pressed` 表示选择。提交失败保留原值和输入草稿。不要改动讨论状态。 |
 | 关闭与重开 | 用户操作时调用 `await submitReview('close', {thread})` 或 `await submitReview('reopen', {thread})`。只区分未关闭和已关闭，保留关闭人和原因。模型代为关闭另走授权后的 MCP 工具。 |
@@ -53,6 +53,8 @@
 传入的 `thread` 是用户看到的完整讨论快照。写后重新读取。遇到 409 或写入结果不明确时保留草稿，刷新并核对最新消息，不自动重发。保留未发表内容，避免重复提交。
 
 ## 验收
+
+- 进度来自 Codex 的执行事件或原生侧聊内对应轮次的记录。音频分段数表示已读取的不同分段，不表示转写已完成。不要根据等待总时长推断失败。用长录音和连续追问确认每条答复的 `replyTo` 都指向对应用户消息。
 
 - 用一条有多次回复的未关闭讨论和两条已关闭讨论，核对入口与对应内容块默认显示 1，关闭后为 0，重开恢复 1。切换筛选只改变列表和当前筛选的计数，历史链接仍可直接打开。
 

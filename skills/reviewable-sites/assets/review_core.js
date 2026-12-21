@@ -26,18 +26,38 @@ export function setReaction(threadId, messageId, reaction) {
   return request(body)
 }
 
-// Poll only while an instant request is outstanding. Never replace a user's draft.
-export function watchInstant(threadId, onChange) {
+export function instantLabel(thread) {
+  const job = thread?.instant
+  if (!job) return ''
+  if (job.state === 'error') return job.error || '即时回复失败，原留言已保留。'
+  let label = '正在等待即时回复'
+  if (job.state === 'running') {
+    label = '正在分析'
+    if (job.stage === 'writing') label = '正在生成回复'
+    else if (job.totalParts && (job.partsDone || 0) < job.totalParts)
+      label = '正在听取录音 · ' + (job.partsDone || 0) + '/' + job.totalParts
+    if (job.startedAt) {
+      const seconds = Math.max(0, Math.floor((Date.now() - job.startedAt) / 1000))
+      label += ' · 已运行 ' + Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒'
+    }
+  }
+  if (job.waiting) label += ' · 另有 ' + job.waiting + ' 条追问等待中'
+  return label
+}
+
+// A failed refresh says nothing about the state of a Codex turn.
+export function watchInstant(threadId, onChange, onProgress) {
   let stopped = false
-  const until = Date.now() + 430000
   async function check() {
     let threads
     try { threads = await listThreads() } catch { threads = null }
     if (stopped) return
-    const job = threads?.find(t => t.id === threadId)?.instant
-    if (!job || job.state === 'error') return onChange(threads)
-    if (Date.now() >= until) return onChange(null)
-    timer = setTimeout(check, 3000)
+    if (threads) {
+      const job = threads.find(t => t.id === threadId)?.instant
+      if (!job || job.state === 'error') return onChange(threads)
+      onProgress?.(threads)
+    }
+    if (!stopped) timer = setTimeout(check, threads ? 3000 : 6000)
   }
   let timer = setTimeout(check, 1500)
   return () => { stopped = true; clearTimeout(timer) }
