@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto'
 import {mkdtemp, rm, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {assertSide, openSide} from './side_chat.mjs'
+import {assertSide, openSide, progressFor, followDesktop} from './side_chat.mjs'
 
 const job = {project:'demo', thread:randomUUID(), source:randomUUID()}
 const parent = id => ({id, historyMode:'paginated', ephemeral:false})
@@ -95,4 +95,52 @@ test('reject malformed entry IDs and ineligible parents before any creation', as
   assert.equal(reads,0)
   await assert.rejects(openSide(call,job,dir))
   assert.equal(reads,1)
+})
+
+test('progress uses distinct successful audio parts for this message and no private content', async () => {
+  const updates=[]
+  const progress=progressFor({message:'m',totalParts:2},async item=>updates.push(item))
+  const part=(n,status='completed',message='m')=>progress({type:'mcpToolCall', tool:'review_desk.listen_to_comment',
+    arguments:{message,part:n},status,result:'not for the UI'})
+  progress({type:'userMessage',text:'not for the UI'})
+  part(1,'failed')
+  part(1,'completed','other')
+  part(1)
+  part(1)
+  part(2)
+  progress({type:'agentMessage',phase:'commentary'})
+  progress({type:'agentMessage',phase:'final_answer'})
+  await new Promise(done=>setImmediate(done))
+  assert.deepEqual(updates,[
+    {stage:'listening',partsDone:0},{stage:'listening',partsDone:1},
+    {stage:'thinking',partsDone:2},{stage:'writing',partsDone:2}
+  ])
+})
+
+test('desktop monitoring waits for the matching turn and requires a confirmed end',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const item={type:'userMessage',clientId:'m'}
+  const data=[{status:'completed',completedAt:12,items:[{...item,clientId:'other'}]},
+    {status:'interrupted',completedAt:null,items:[item]}]
+  const client={async call(method,{threadId,itemsView}) {
+    assert.deepEqual([method,threadId,itemsView],['thread/turns/list','side','full'])
+    return {data}
+  }}
+  const seen=[]
+  const done=followDesktop(client,'side',{message:'m'},item=>seen.push(item),async()=>true)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(seen,[item])
+  data[1].completedAt=13
+  t.mock.timers.tick(4000)
+  await assert.rejects(done,/中断/)
+  await followDesktop(client,'side',{message:'m'},()=>assert.fail('should not read closed job'),async()=>false)
+})
+
+test('a finished desktop turn is not a successful reply when the write failed',async()=>{
+  const data=[{status:'completed',completedAt:123,items:[
+    {type:'userMessage',clientId:'m'},
+    {type:'mcpToolCall',tool:'review_desk.reply_to_comment',status:'failed'}
+  ]}]
+  const client={call:async()=>({data})}
+  await assert.rejects(followDesktop(client,'side',{message:'m'},()=>{},async()=>true),/回帖失败/)
 })
